@@ -1,0 +1,246 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Falls Summary Processor</title>
+ 
+  <!-- Load SheetJS the same way as your working example -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+ 
+  <style>
+    :root { font-family: system-ui, -apple-system, Segoe UI, Roboto, Arial, sans-serif; }
+    body { margin: 32px; color:#222; }
+    h1 { font-size: 1.25rem; margin: 0 0 .5rem; }
+    .row { display:flex; gap:12px; align-items:center; flex-wrap:wrap; margin: 12px 0; }
+    input[type="file"] { padding:8px; }
+    button { padding:10px 16px; border:1px solid #111; background:#111; color:#fff; border-radius:8px; cursor:pointer; }
+    button:disabled { opacity:.5; cursor:not-allowed; }
+    .muted { color:#666; }
+    .status { margin: 6px 0 0; }
+    .ok { color:#0a7f3f; }
+    .err { color:#a40000; }
+    table { border-collapse: collapse; margin-top: 12px; width: 100%; }
+    th, td { border: 1px solid #ddd; padding: 8px; text-align: left; }
+    th { background: #fafafa; }
+  </style>
+</head>
+<body>
+  <h1>Falls Summary Processor</h1>
+  <p class="muted">Upload your exported Excel, then click <b>Process</b>. The downloaded file will include: Care recipient, (blank), Had one or more fall? (Yes/No), Major injury? (Yes/No).</p>
+ 
+  <div class="row">
+    <input id="file" type="file" accept=".xlsx,.xls,.csv" />
+    <button id="processBtn" disabled>Process</button>
+    <span id="fileInfo" class="muted"></span>
+  </div>
+  <div id="status" class="status muted"></div>
+  <div id="preview"></div>
+ 
+  <!-- Your script runs AFTER SheetJS has been loaded -->
+  <script>
+    (function(){
+      const fileInput  = document.getElementById('file');
+      const processBtn = document.getElementById('processBtn');
+      const fileInfo   = document.getElementById('fileInfo');
+      const statusEl   = document.getElementById('status');
+      const previewEl  = document.getElementById('preview');
+ 
+      // Safety check: ensure XLSX is present (same technique as your working code — CDN first, inline script after)
+      if (typeof XLSX === 'undefined') {
+        statusEl.className = 'status err';
+        statusEl.textContent = 'Error: XLSX failed to load. Check your network or CDN blocking.';
+        return;
+      }
+ 
+      let loadedFile;
+ 
+      fileInput.addEventListener('change', () => {
+        loadedFile = fileInput.files && fileInput.files[0] ? fileInput.files[0] : undefined;
+        fileInfo.textContent = loadedFile ? `Selected: ${loadedFile.name}` : '';
+        processBtn.disabled = !loadedFile;
+        statusEl.textContent = '';
+        previewEl.innerHTML = '';
+      });
+ 
+      processBtn.addEventListener('click', async () => {
+        if (!loadedFile) return;
+ 
+        processBtn.disabled = true;
+        statusEl.className = 'status muted';
+        statusEl.textContent = 'Reading file…';
+ 
+        try {
+          const data = await loadedFile.arrayBuffer();
+          const wb = XLSX.read(new Uint8Array(data), { type: 'array' });
+          const firstSheetName = wb.SheetNames[0];
+          const ws = wb.Sheets[firstSheetName];
+          const rows = XLSX.utils.sheet_to_json(ws, { defval: '' });
+ 
+          if (!rows.length) throw new Error('No rows found in the first sheet.');
+ 
+          // Build flexible header map (case/space tolerant; includes a couple alternates)
+          const headerMap = buildHeaderMap(Object.keys(rows[0] || {}));
+          const required = ['Family Name', 'Given Name', 'Type of Incident', 'Injury or injuries sustained'];
+          const missing = required.filter(r => !headerMap[r]);
+          if (missing.length) {
+            throw new Error(`Missing required column(s): ${missing.join(', ')}`);
+          }
+ 
+          // Aggregate by cleaned full name
+          const agg = new Map(); // cleanName -> { displayName, hadFall, hadMajor }
+ 
+          for (const r of rows) {
+            const family = (r[headerMap['Family Name']] ?? '').toString();
+            const given  = (r[headerMap['Given Name']] ?? '').toString();
+            const type   = (r[headerMap['Type of Incident']] ?? '').toString();
+            const injury = (r[headerMap['Injury or injuries sustained']] ?? '').toString();
+ 
+            const fullName = [given, family].filter(Boolean).join(' ').trim();
+            const clean = cleanName(fullName);
+            if (!clean) continue;
+ 
+            if (!agg.has(clean)) {
+              agg.set(clean, { displayName: prettyName(fullName) || clean, hadFall: false, hadMajor: false });
+            }
+ 
+            if (isFall(type)) {
+              const entry = agg.get(clean);
+              entry.hadFall = true;
+              if (containsMajor(injury)) entry.hadMajor = true;
+            }
+          }
+ 
+          if (agg.size === 0) throw new Error('No recognisable records (names/incidents) found.');
+ 
+          // Build output: Care recipient | (blank) | Had one or more fall? | Major injury?
+          const out = [['Care recipient', '', 'Had one or more fall?', 'Major injury?']];
+          const sorted = [...agg.values()].sort((a,b) => a.displayName.localeCompare(b.displayName, undefined, {sensitivity:'base'}));
+          for (const e of sorted) {
+            out.push([ e.displayName, '', e.hadFall ? 'Yes' : 'No', e.hadMajor ? 'Yes' : 'No' ]);
+          }
+ 
+          // Create workbook to download
+          const outWs = XLSX.utils.aoa_to_sheet(out);
+          autoSizeColumns(outWs, out);
+          const outWb = XLSX.utils.book_new();
+          XLSX.utils.book_append_sheet(outWb, outWs, 'Falls Summary');
+ 
+          const stamp = new Date().toISOString().slice(0,19).replace(/[:T]/g,'-');
+          const outName = `Falls_Summary_${stamp}.xlsx`;
+ 
+          XLSX.writeFile(outWb, outName, { compression: true });
+ 
+          statusEl.className = 'status ok';
+          statusEl.textContent = `Done. Downloaded "${outName}". See preview below.`;
+          renderPreview(out, 25);
+ 
+        } catch (err) {
+          console.error(err);
+          statusEl.className = 'status err';
+          statusEl.textContent = `Error: ${err.message}`;
+        } finally {
+          processBtn.disabled = false;
+        }
+      });
+ 
+      // ---------- Helpers ----------
+      function buildHeaderMap(headers) {
+        const normalize = s => s.toString().trim().toLowerCase()
+          .replace(/\s+/g, ' ')
+          .replace(/\u00A0/g, ' ')
+          .replace(/\s/g, '');
+ 
+        const indexByKey = new Map();
+        headers.forEach(h => indexByKey.set(normalize(h), h));
+ 
+        const want = [
+          'Family Name',
+          'Given Name',
+          'Type of Incident',
+          'Injury or injuries sustained'
+        ];
+        const map = {};
+        for (const w of want) {
+          const k = normalize(w);
+          const candidates = [k];
+          if (w === 'Injury or injuries sustained') {
+            candidates.push(normalize('Type of Injury Sustained'));
+            candidates.push(normalize('Injury sustained'));
+          }
+          let found;
+          for (const c of candidates) {
+            if (indexByKey.has(c)) { found = indexByKey.get(c); break; }
+          }
+          if (found) map[w] = found;
+        }
+        return map;
+      }
+ 
+      function cleanName(s) {
+        if (!s) return '';
+        return s.replace(/\u00A0/g, ' ').replace(/\s+/g, ' ').trim().toUpperCase();
+      }
+ 
+      function prettyName(s) {
+        return s
+          .toLowerCase()
+          .replace(/\b([a-z])/g, m => m.toUpperCase())
+          .replace(/\b(Mc)([a-z])/g, (_, a, b) => a + b.toUpperCase());
+      }
+ 
+      function isFall(type) {
+        if (!type) return false;
+        const t = type.toString().toLowerCase().trim();
+        return t === 'falls witnessed' || t === 'falls unwitnessed';
+      }
+ 
+      function containsMajor(injuryText) {
+        if (!injuryText) return false;
+        return /major\s*injury/i.test(injuryText);
+      }
+ 
+      function autoSizeColumns(ws, data) {
+        const colWidths = [];
+        for (let c = 0; c < data[0].length; c++) {
+          let maxLen = 10;
+          for (let r = 0; r < data.length; r++) {
+            const cell = data[r][c] == null ? '' : String(data[r][c]);
+            if (cell.length > maxLen) maxLen = cell.length;
+          }
+          colWidths.push({ wch: Math.min(60, Math.max(12, maxLen + 2)) });
+        }
+        ws['!cols'] = colWidths;
+      }
+ 
+      function renderPreview(outAOA, maxRows = 25) {
+        const header = outAOA[0] || [];
+        const body = outAOA.slice(1, 1 + maxRows);
+ 
+        let html = '<table><thead><tr>';
+        for (const h of header) html += `<th>${escapeHtml(h)}</th>`;
+        html += '</tr></thead><tbody>';
+        for (const row of body) {
+          html += '<tr>';
+          for (const cell of row) {
+            html += `<td>${escapeHtml(cell == null ? '' : String(cell))}</td>`;
+          }
+          html += '</tr>';
+        }
+        html += '</tbody></table>';
+ 
+        previewEl.innerHTML = html;
+      }
+ 
+      function escapeHtml(s) {
+        return String(s)
+          .replace(/&/g,'&amp;')
+          .replace(/</g,'&lt;')
+          .replace(/>/g,'&gt;')
+          .replace(/"/g,'&quot;')
+          .replace(/'/g,'&#39;');
+      }
+    })();
+  </script>
+</body>
+</html>
+ 
